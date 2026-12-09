@@ -70,6 +70,8 @@ from skyrl.utils.storage import download_file
 
 # Validation patterns for train_run_ids, model_ids and checkpoint_ids
 ID_PATTERN = r"^[a-zA-Z0-9_-]+$"
+# Model ids also include the "{session_id}:train:{model_seq_id}" form tinker >= 0.41 derives.
+MODEL_ID_PATTERN = r"^[a-zA-Z0-9_-]+(:train:[0-9]+)?$"
 ID_MAX_LENGTH = 255
 
 API_SERVER_STARTUP_ARGS = ["-m", "skyrl.tinker.api"]
@@ -1464,6 +1466,37 @@ def _load_created_model_id(session_id: str, model_seq_id: int) -> str:
     return f"{session_id}:train:{model_seq_id}"
 
 
+async def _create_model_for_load(
+    session: AsyncSession, request: LoadWeightsRequest, model_id: str, source_model_id: str
+) -> bool:
+    """Create the model a session-addressed LoadWeightsRequest loads into, from the checkpoint's
+    source model. Returns False if the model already exists."""
+    if await session.get(ModelDB, model_id) is not None:
+        return False
+    source_model = await get_model(session, source_model_id)
+    if request.base_model is not None and request.base_model != source_model.base_model:
+        raise HTTPException(
+            status_code=400,
+            detail=f"base_model {request.base_model!r} does not match the checkpoint's {source_model.base_model!r}",
+        )
+    source_create = await session.get(FutureDB, source_model.request_id)
+    try:
+        # Savepoint, as in create_future: a concurrent identical request may create the model first.
+        async with session.begin_nested():
+            await _register_model(
+                session,
+                session_id=request.session_id,
+                model_id=model_id,
+                base_model=source_model.base_model,
+                lora_config=types.LoraConfig.model_validate(source_model.lora_config),
+                model_role=source_create.request_data.get("model_role", "policy") if source_create else "policy",
+            )
+            await session.flush()
+    except IntegrityError:
+        return False
+    return True
+
+
 @app.post("/api/v1/create_model", response_model=CreateModelResponse)
 async def create_model(request: CreateModelRequest, session: AsyncSession = Depends(get_session)):
     """Create a new model, optionally with a LoRA adapter."""
@@ -1666,62 +1699,49 @@ async def load_weights(request: LoadWeightsRequest, req: Request, session: Async
         load_optimizer=request.optimizer,
     )
 
-    if request.model_id is not None:
-        model_id = request.model_id
-        await get_model(session, model_id)
-    else:
-        model_id = _load_created_model_id(request.session_id, request.model_seq_id)
-        if await session.get(ModelDB, model_id) is None:
-            source_model = await get_model(session, source_model_id)
-            if request.base_model is not None and request.base_model != source_model.base_model:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"base_model {request.base_model!r} does not match the checkpoint's {source_model.base_model!r}",
-                )
-            source_create = await session.get(FutureDB, source_model.request_id)
-            await _register_model(
-                session,
-                session_id=request.session_id,
-                model_id=model_id,
-                base_model=source_model.base_model,
-                lora_config=types.LoraConfig.model_validate(source_model.lora_config),
-                model_role=source_create.request_data.get("model_role", "policy") if source_create else "policy",
-            )
+    # Serializes the check-then-create below on SQLite; on other databases the savepoint in
+    # _create_model_for_load turns a concurrent duplicate into the retry path.
+    async with req.app.state.db_write_lock:
+        if request.model_id is not None:
+            model_id = request.model_id
+            await get_model(session, model_id)
         else:
-            # The model exists, so this is a retry of a request that already created it
-            # (the request carries no seq_id to dedupe on): return the load it queued.
-            queued_load = (
-                await session.exec(
-                    select(FutureDB).where(
-                        FutureDB.model_id == model_id,
-                        FutureDB.request_type == types.RequestType.LOAD_WEIGHTS,
+            model_id = _load_created_model_id(request.session_id, request.model_seq_id)
+            if not await _create_model_for_load(session, request, model_id, source_model_id):
+                # The model exists, so this is a retry of a request that already created it
+                # (the request carries no seq_id to dedupe on): return the load it queued.
+                queued_load = (
+                    await session.exec(
+                        select(FutureDB).where(
+                            FutureDB.model_id == model_id,
+                            FutureDB.request_type == types.RequestType.LOAD_WEIGHTS,
+                        )
                     )
-                )
-            ).first()
-            if queued_load is not None and queued_load.request_data == load_input.model_dump(mode="json"):
-                return FutureResponse(
-                    future_id=str(queued_load.request_id), status="pending", request_id=str(queued_load.request_id)
-                )
+                ).first()
+                if queued_load is not None and queued_load.request_data == load_input.model_dump(mode="json"):
+                    return FutureResponse(
+                        future_id=str(queued_load.request_id), status="pending", request_id=str(queued_load.request_id)
+                    )
 
-    prior_requests = await session.exec(
-        select(func.count())
-        .select_from(FutureDB)
-        .where(FutureDB.model_id == model_id)
-        .where(FutureDB.request_type != types.RequestType.CREATE_MODEL)
-    )
-    prior_count = prior_requests.one()
-    if prior_count > 0:
-        seq_id = request.seq_id if request.seq_id is not None else prior_count + 1
-        raise HTTPException(status_code=400, detail=f"LoadWeights is not permitted with seq_id {seq_id}")
+        prior_requests = await session.exec(
+            select(func.count())
+            .select_from(FutureDB)
+            .where(FutureDB.model_id == model_id)
+            .where(FutureDB.request_type != types.RequestType.CREATE_MODEL)
+        )
+        prior_count = prior_requests.one()
+        if prior_count > 0:
+            seq_id = request.seq_id if request.seq_id is not None else prior_count + 1
+            raise HTTPException(status_code=400, detail=f"LoadWeights is not permitted with seq_id {seq_id}")
 
-    request_id = await create_future(
-        session=session,
-        request_type=types.RequestType.LOAD_WEIGHTS,
-        model_id=model_id,
-        request_data=load_input,
-    )
+        request_id = await create_future(
+            session=session,
+            request_type=types.RequestType.LOAD_WEIGHTS,
+            model_id=model_id,
+            request_data=load_input,
+        )
 
-    await session.commit()
+        await session.commit()
 
     return FutureResponse(future_id=str(request_id), status="pending", request_id=str(request_id))
 
@@ -2113,7 +2133,7 @@ async def list_training_runs(
 @app.get("/api/v1/training_runs/{unique_id}/checkpoints/{checkpoint_id}/archive")
 async def get_checkpoint_archive_url(
     request: Request,
-    unique_id: str = fastapi.Path(..., pattern=ID_PATTERN, max_length=ID_MAX_LENGTH),
+    unique_id: str = fastapi.Path(..., pattern=MODEL_ID_PATTERN, max_length=ID_MAX_LENGTH),
     checkpoint_id: str = fastapi.Path(..., pattern=ID_PATTERN, max_length=ID_MAX_LENGTH),
     session: AsyncSession = Depends(get_session),
 ):
@@ -2132,7 +2152,7 @@ async def get_checkpoint_archive_url(
 @app.get("/api/v1/training_runs/{unique_id}/checkpoints/{checkpoint_id}/download")
 async def download_checkpoint_archive(
     request: Request,
-    unique_id: str = fastapi.Path(..., pattern=ID_PATTERN, max_length=ID_MAX_LENGTH),
+    unique_id: str = fastapi.Path(..., pattern=MODEL_ID_PATTERN, max_length=ID_MAX_LENGTH),
     checkpoint_id: str = fastapi.Path(..., pattern=ID_PATTERN, max_length=ID_MAX_LENGTH),
     session: AsyncSession = Depends(get_session),
 ):
@@ -2155,7 +2175,7 @@ async def download_checkpoint_archive(
 @app.delete("/api/v1/training_runs/{unique_id}/checkpoints/{checkpoint_path:path}", status_code=204)
 async def delete_checkpoint(
     request: Request,
-    unique_id: str = fastapi.Path(..., pattern=ID_PATTERN, max_length=ID_MAX_LENGTH),
+    unique_id: str = fastapi.Path(..., pattern=MODEL_ID_PATTERN, max_length=ID_MAX_LENGTH),
     checkpoint_path: str = fastapi.Path(...),
     checkpoint_type: types.CheckpointType | None = fastapi.Query(None),
     session: AsyncSession = Depends(get_session),
@@ -2200,7 +2220,7 @@ async def delete_checkpoint(
 
 @app.get("/api/v1/training_runs/{unique_id}/checkpoints")
 async def list_checkpoints(
-    unique_id: str = fastapi.Path(..., pattern=ID_PATTERN, max_length=ID_MAX_LENGTH),
+    unique_id: str = fastapi.Path(..., pattern=MODEL_ID_PATTERN, max_length=ID_MAX_LENGTH),
     session: AsyncSession = Depends(get_session),
 ):
     """List checkpoints for a model."""
@@ -2231,7 +2251,7 @@ async def list_checkpoints(
 
 @app.get("/api/v1/models/{unique_id}/checkpoints")
 async def list_checkpoints_models(
-    unique_id: str = fastapi.Path(..., pattern=ID_PATTERN, max_length=ID_MAX_LENGTH),
+    unique_id: str = fastapi.Path(..., pattern=MODEL_ID_PATTERN, max_length=ID_MAX_LENGTH),
     session: AsyncSession = Depends(get_session),
 ):
     """Just to be compatible with tinker SDK"""
